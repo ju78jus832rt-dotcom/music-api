@@ -30,7 +30,7 @@ def cleanup_file(filepath: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "Music API v3 is running"}
+    return {"status": "ok", "message": "Music API v4 is running"}
 
 @app.get("/search")
 def search_music(q: str, platform: str = "youtube", limit: int = 8):
@@ -48,16 +48,18 @@ def search_music(q: str, platform: str = "youtube", limit: int = 8):
             }]
         }
 
+    # 1. Bilibili 雙重備援搜尋（先走 B 站網頁端接口，失敗自動改用 yt-dlp 搜索）
     if platform == "bilibili":
         try:
             encoded_q = urllib.parse.quote(q)
-            api_url = f"https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={encoded_q}&page=1&page_size={limit}"
+            api_url = f"https://api.bilibili.com/x/web-interface/wbi/search/type?search_type=video&keyword={encoded_q}&page=1&page_size={limit}"
             req = urllib.request.Request(
                 api_url,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                    "Referer": "https://www.bilibili.com/",
-                    "Cookie": "buvid3=infoc;"
+                    "Referer": "https://search.bilibili.com/",
+                    "Origin": "https://search.bilibili.com",
+                    "Cookie": "buvid3=99999999-9999-9999-9999-999999999999infoc; b_nut=1700000000;"
                 }
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -80,10 +82,35 @@ def search_music(q: str, platform: str = "youtube", limit: int = 8):
                         "thumbnail": pic,
                         "platform": "bilibili"
                     })
+                if results:
+                    return {"status": "success", "results": results}
+        except Exception:
+            pass
+
+        # B 站備援：改用 yt-dlp 完整解析（不開 extract_flat 才能抓出 bvid 與標題）
+        try:
+            ydl_bili = {"quiet": True, "extract_flat": False, "skip_download": True}
+            with yt_dlp.YoutubeDL(ydl_bili) as ydl:
+                info = ydl.extract_info(f"bilisearch{limit}:{q}", download=False)
+                results = []
+                for entry in info.get("entries", []):
+                    if not entry:
+                        continue
+                    vid = entry.get("id")
+                    url = entry.get("webpage_url") or (f"https://www.bilibili.com/video/{vid}" if vid else None)
+                    results.append({
+                        "id": vid,
+                        "title": entry.get("title") or "B站音訊",
+                        "uploader": entry.get("uploader") or "Bilibili UP主",
+                        "url": url,
+                        "thumbnail": entry.get("thumbnail"),
+                        "platform": "bilibili"
+                    })
                 return {"status": "success", "results": results}
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"B站搜尋錯誤: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"B站搜尋失敗: {str(e)}")
 
+    # 2. YouTube 搜尋
     ydl_opts = {"quiet": True, "extract_flat": True, "skip_download": True}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -116,6 +143,13 @@ def download_music(url: str, background_tasks: BackgroundTasks):
     output_template = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
     is_bili = "bilibili" in url
 
+    # 讀取從 Render 環境變數注入的 YouTube Cookies（徹底解除機器人驗證）
+    cookie_path = "/tmp/cookies.txt"
+    yt_cookies = os.environ.get("YT_COOKIES", "").strip()
+    if yt_cookies and not is_bili:
+        with open(cookie_path, "w", encoding="utf-8") as cf:
+            cf.write(yt_cookies)
+
     base_opts = {
         "format": "bestaudio/best",
         "outtmpl": output_template,
@@ -127,14 +161,15 @@ def download_music(url: str, background_tasks: BackgroundTasks):
         "noplaylist": True,
     }
 
-    if not is_bili:
+    if yt_cookies and not is_bili and os.path.exists(cookie_path):
+        base_opts["cookiefile"] = cookie_path
+    elif not is_bili:
         base_opts["extractor_args"] = {
             "youtube": {
                 "player_client": ["tv_embedded", "ios", "mweb", "android"]
             }
         }
 
-    # 先嘗試含封面嵌入，若失敗則自動退回純音訊轉檔
     attempts = [
         {
             **base_opts,
