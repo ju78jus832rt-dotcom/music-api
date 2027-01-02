@@ -1,8 +1,9 @@
 import os
 import glob
+import json
+import re
 import urllib.request
 import urllib.parse
-import json
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -21,6 +22,19 @@ app.add_middleware(
 DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+PIPED_NODES = [
+    "https://kavin.rocks",
+    "https://tokhmi.xyz",
+    "https://moomoo.me",
+    "https://piped.yt"
+]
+
+INVIDIOUS_NODES = [
+    "https://nadeko.net",
+    "https://nerdvpn.de",
+    "https://yewtu.be"
+]
+
 def cleanup_file(filepath: str):
     if os.path.exists(filepath):
         try:
@@ -28,9 +42,17 @@ def cleanup_file(filepath: str):
         except Exception:
             pass
 
+def http_get_json(url: str, headers=None, timeout=8):
+    req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "Music API v4 is running"}
+    return {"status": "ok", "message": "Cloud Proxy Music API is running"}
 
 @app.get("/search")
 def search_music(q: str, platform: str = "youtube", limit: int = 8):
@@ -39,172 +61,147 @@ def search_music(q: str, platform: str = "youtube", limit: int = 8):
         return {
             "status": "success",
             "results": [{
-                "id": "direct_url",
-                "title": "直接下載連結：" + q,
-                "uploader": "網址直連",
+                "id": "direct_link",
+                "title": "直接網址音訊：" + q[:40],
+                "uploader": "直接連結下載",
                 "url": q,
                 "thumbnail": None,
                 "platform": "bilibili" if "bilibili" in q else "youtube"
             }]
         }
 
-    # 1. Bilibili 雙重備援搜尋（先走 B 站網頁端接口，失敗自動改用 yt-dlp 搜索）
     if platform == "bilibili":
+        results = []
         try:
             encoded_q = urllib.parse.quote(q)
-            api_url = f"https://api.bilibili.com/x/web-interface/wbi/search/type?search_type=video&keyword={encoded_q}&page=1&page_size={limit}"
-            req = urllib.request.Request(
-                api_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                    "Referer": "https://search.bilibili.com/",
-                    "Origin": "https://search.bilibili.com",
-                    "Cookie": "buvid3=99999999-9999-9999-9999-999999999999infoc; b_nut=1700000000;"
-                }
-            )
+            search_url = "https://bilibili.com" + encoded_q
+            req = urllib.request.Request(search_url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": "https://bilibili.com"
+            })
             with urllib.request.urlopen(req, timeout=10) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-                items = raw.get("data", {}).get("result", [])
-                results = []
-                for item in items[:limit]:
-                    bvid = item.get("bvid")
-                    if not bvid:
-                        continue
-                    title = item.get("title", "").replace('<em class="keyword">', "").replace("</em>", "")
-                    pic = item.get("pic", "")
-                    if pic.startswith("//"):
-                        pic = "https:" + pic
+                html = resp.read().decode("utf-8", errors="ignore")
+                bvids = list(dict.fromkeys(re.findall(r"BV[a-zA-Z0-9]{10}", html)))
+                for bv in bvids[:limit]:
                     results.append({
-                        "id": bvid,
-                        "title": title or "未知標題",
-                        "uploader": item.get("author") or "Bilibili UP主",
-                        "url": f"https://www.bilibili.com/video/{bvid}",
-                        "thumbnail": pic,
+                        "id": bv,
+                        "title": "Bilibili 影片 (" + bv + ")",
+                        "uploader": "Bilibili",
+                        "url": "https://bilibili.com" + bv,
+                        "thumbnail": None,
                         "platform": "bilibili"
                     })
-                if results:
-                    return {"status": "success", "results": results}
+            if results:
+                return {"status": "success", "results": results}
         except Exception:
             pass
+        raise HTTPException(status_code=500, detail="B站目前阻擋雲端搜尋，請直接貼上B站影片網址搜尋下載")
 
-        # B 站備援：改用 yt-dlp 完整解析（不開 extract_flat 才能抓出 bvid 與標題）
+    encoded_q = urllib.parse.quote(q)
+    for node in PIPED_NODES:
         try:
-            ydl_bili = {"quiet": True, "extract_flat": False, "skip_download": True}
-            with yt_dlp.YoutubeDL(ydl_bili) as ydl:
-                info = ydl.extract_info(f"bilisearch{limit}:{q}", download=False)
-                results = []
-                for entry in info.get("entries", []):
-                    if not entry:
-                        continue
-                    vid = entry.get("id")
-                    url = entry.get("webpage_url") or (f"https://www.bilibili.com/video/{vid}" if vid else None)
-                    results.append({
-                        "id": vid,
-                        "title": entry.get("title") or "B站音訊",
-                        "uploader": entry.get("uploader") or "Bilibili UP主",
-                        "url": url,
-                        "thumbnail": entry.get("thumbnail"),
-                        "platform": "bilibili"
-                    })
-                return {"status": "success", "results": results}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"B站搜尋失敗: {str(e)}")
-
-    # 2. YouTube 搜尋
-    ydl_opts = {"quiet": True, "extract_flat": True, "skip_download": True}
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+            data = http_get_json(node + "/search?q=" + encoded_q + "&filter=music_songs", timeout=6)
+            items = data.get("items", [])
+            if not items:
+                data = http_get_json(node + "/search?q=" + encoded_q + "&filter=videos", timeout=6)
+                items = data.get("items", [])
             results = []
-            for entry in info.get("entries", []):
-                if not entry:
+            for item in items[:limit]:
+                vid_url = item.get("url", "")
+                vid = vid_url.split("v=")[-1] if "v=" in vid_url else vid_url.split("/")[-1]
+                if not vid:
                     continue
-                vid = entry.get("id")
-                url = f"https://www.youtube.com/watch?v={vid}" if vid else (entry.get("url") or entry.get("webpage_url"))
                 results.append({
                     "id": vid,
-                    "title": entry.get("title") or "未知標題",
-                    "uploader": entry.get("uploader") or entry.get("channel") or "YouTube 頻道",
-                    "url": url,
-                    "thumbnail": entry.get("thumbnail") or (
-                        entry.get("thumbnails")[0]["url"] if entry.get("thumbnails") else None
-                    ),
+                    "title": item.get("title") or "未知歌曲",
+                    "uploader": item.get("uploaderName") or "YouTube",
+                    "url": "https://youtube.com" + vid,
+                    "thumbnail": item.get("thumbnail"),
                     "platform": "youtube"
                 })
-            return {"status": "success", "results": results}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"YT搜尋錯誤: {str(e)}")
+            if results:
+                return {"status": "success", "results": results}
+        except Exception:
+            continue
+
+    for node in INVIDIOUS_NODES:
+        try:
+            items = http_get_json(node + "/api/v1/search?q=" + encoded_q + "&type=video", timeout=6)
+            results = []
+            for item in items[:limit]:
+                vid = item.get("videoId")
+                if not vid:
+                    continue
+                thumbs = item.get("videoThumbnails", [])
+                thumb_url = thumbs[0].get("url") if thumbs else None
+                results.append({
+                    "id": vid,
+                    "title": item.get("title") or "未知歌曲",
+                    "uploader": item.get("author") or "YouTube",
+                    "url": "https://youtube.com" + vid,
+                    "thumbnail": thumb_url,
+                    "platform": "youtube"
+                })
+            if results:
+                return {"status": "success", "results": results}
+        except Exception:
+            continue
+
+    raise HTTPException(status_code=500, detail="公開搜尋節點暫時忙碌，請稍後再試或改用匯入管理")
 
 @app.get("/download")
 def download_music(url: str, background_tasks: BackgroundTasks):
-    if not url or url in ("null", "None"):
-        raise HTTPException(status_code=400, detail="無效的影片網址")
+    vid = ""
+    if "v=" in url:
+        vid = url.split("v=")[-1].split("&")[0]
+    elif "youtu.be/" in url:
+        vid = url.split("youtu.be/")[-1].split("?")[0]
+
+    if vid and ("youtube.com" in url or "youtu.be" in url):
+        for node in PIPED_NODES:
+            try:
+                data = http_get_json(node + "/streams/" + vid, timeout=8)
+                audio_streams = data.get("audioStreams", [])
+                m4a_streams = [s for s in audio_streams if "mp4" in s.get("mimeType", "")]
+                target = m4a_streams[0] if m4a_streams else (audio_streams[0] if audio_streams else None)
+                if target and target.get("url"):
+                    title = re.sub(r'[\\/*?:"<>|]', "_", data.get("title", vid))
+                    out_file = os.path.join(DOWNLOAD_DIR, vid + ".m4a")
+                    req = urllib.request.Request(target["url"], headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=25) as resp, open(out_file, "wb") as f:
+                        f.write(resp.read())
+                    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
+                        background_tasks.add_task(cleanup_file, out_file)
+                        return FileResponse(path=out_file, media_type="audio/mp4", filename=title + ".m4a")
+            except Exception:
+                continue
 
     output_template = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
-    is_bili = "bilibili" in url
-
-    # 讀取從 Render 環境變數注入的 YouTube Cookies（徹底解除機器人驗證）
-    cookie_path = "/tmp/cookies.txt"
-    yt_cookies = os.environ.get("YT_COOKIES", "").strip()
-    if yt_cookies and not is_bili:
-        with open(cookie_path, "w", encoding="utf-8") as cf:
-            cf.write(yt_cookies)
-
-    base_opts = {
+    ydl_opts = {
         "format": "bestaudio/best",
         "outtmpl": output_template,
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Referer": "https://www.bilibili.com/" if is_bili else "https://www.youtube.com/"
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://bilibili.com" if "bilibili" in url else "https://youtube.com"
         },
+        "postprocessors": [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "192"}
+        ],
         "quiet": True,
-        "noplaylist": True,
     }
-
-    if yt_cookies and not is_bili and os.path.exists(cookie_path):
-        base_opts["cookiefile"] = cookie_path
-    elif not is_bili:
-        base_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["tv_embedded", "ios", "mweb", "android"]
-            }
-        }
-
-    attempts = [
-        {
-            **base_opts,
-            "writethumbnail": True,
-            "postprocessors": [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "192"},
-                {"key": "FFmpegMetadata", "add_metadata": True},
-                {"key": "EmbedThumbnail"},
-            ],
-        },
-        {
-            **base_opts,
-            "writethumbnail": False,
-            "postprocessors": [
-                {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "192"},
-            ],
-        }
-    ]
-
-    last_error = ""
-    for opts in attempts:
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                video_id = info.get("id")
-                title = info.get("title", "audio").replace("/", "_").replace("\", "_")
-                expected_file = os.path.join(DOWNLOAD_DIR, f"{video_id}.m4a")
-                if os.path.exists(expected_file):
-                    for leftover in glob.glob(os.path.join(DOWNLOAD_DIR, f"{video_id}.*")):
-                        if leftover != expected_file:
-                            cleanup_file(leftover)
-                    background_tasks.add_task(cleanup_file, expected_file)
-                    return FileResponse(path=expected_file, media_type="audio/mp4", filename=f"{title}.m4a")
-        except Exception as e:
-            last_error = str(e)
-            continue
-
-    raise HTTPException(status_code=500, detail=f"下載失敗: {last_error}")
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            video_id = info.get("id")
+            title = re.sub(r'[\\/*?:"<>|]', "_", info.get("title", "audio"))
+            expected_file = os.path.join(DOWNLOAD_DIR, video_id + ".m4a")
+            if not os.path.exists(expected_file):
+                files = glob.glob(os.path.join(DOWNLOAD_DIR, video_id + ".*"))
+                if files:
+                    expected_file = files[0]
+                else:
+                    raise HTTPException(status_code=500, detail="無法取得音訊檔案")
+            background_tasks.add_task(cleanup_file, expected_file)
+            return FileResponse(path=expected_file, media_type="audio/mp4", filename=title + ".m4a")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
